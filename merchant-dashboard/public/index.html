@@ -755,7 +755,7 @@
                 <a href="#">Contact</a>
             </div>
             <p>G.A. Brederodestraat 100, 1132 ST Volendam, Netherlands</p>
-            <p>Email: info@apiblockchain.io | Phone: +31 6 52 82 42 45</p>
+            <p>Email: info@apiblockchain.io</p>
         </div>
     </footer>
 
@@ -860,7 +860,7 @@
         function checkout(plan, amount) {
             if (plan === 'enterprise') {
                 // For enterprise, show contact form
-                alert('Thank you for your interest in our Enterprise plan!\n\nPlease contact our sales team at:\nEmail: sales@apiblockchain.io\nPhone: +31 6 52 82 42 45');
+                alert('Thank you for your interest in our Enterprise plan!\n\nPlease contact our sales team at:\nEmail: sales@apiblockchain.io');
                 window.location.href = 'mailto:sales@apiblockchain.io?subject=Enterprise%20Plan%20Inquiry';
             } else {
                 const summary = plan.charAt(0).toUpperCase() + plan.slice(1);

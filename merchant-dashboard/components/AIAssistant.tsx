@@ -475,7 +475,7 @@ The system handles international combinations so you stay compliant everywhere.`
 
     // SUPPORT & ONBOARDING
     if (msg.includes('support') || msg.includes('help') || msg.includes('contact')) {
-      return "24/7 priority support for Pro+ customers. Email: support@apiblockchain.io | Phone: +31 (0)6 5282 4245. Live chat in dashboard. Response time: <30 minutes for urgent issues.";
+      return "24/7 priority support for Pro+ customers. Email: support@apiblockchain.io. Live chat in dashboard. Response time: <30 minutes for urgent issues.";
     }
     if (msg.includes('onboarding') || msg.includes('training') || msg.includes('getting started')) {
       return "Free onboarding session: API setup, payment configuration, testing, and first live transaction. Video tutorials, docs, and code examples. 30-day money-back guarantee if you're not satisfied.";
@@ -517,7 +517,7 @@ The system handles international combinations so you stay compliant everywhere.`
     }
 
     if (msg.includes('contact') || msg.includes('support') || msg.includes('email') || msg.includes('phone')) {
-      return `Contact & Support:\n- Email sales: sales@apiblockchain.io\n- Support: support@apiblockchain.io\n- Phone: +31 (0)6 5282 4245\n- For urgent production incidents, email incident@apiblockchain.io`;
+      return `Contact & Support:\n- Email sales: sales@apiblockchain.io\n- Support: support@apiblockchain.io\n- For urgent production incidents, email incident@apiblockchain.io`;
     }
 
     // DEFAULT HELPFUL RESPONSES
