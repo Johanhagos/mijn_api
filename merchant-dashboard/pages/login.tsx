@@ -51,11 +51,11 @@ export default function Login() {
       const res = await fetch(`${API_BASE}/forgot_password`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: forgotEmail }),
+        body: JSON.stringify({ email: forgotEmail }),
       });
-      if (!res.ok) throw new Error('Request failed');
-      const body = await res.json();
-      setForgotResult(body.password || '');
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.detail || 'Could not request a password reset');
+      setForgotResult('If an account exists for this email, a password reset link has been sent.');
     } catch (err: any) {
       setForgotError(err?.message || 'Failed to reset password');
     } finally {
@@ -105,8 +105,8 @@ export default function Login() {
           <h2 className="text-lg font-semibold">Forgot your password?</h2>
           <div className="flex gap-2 mt-2" role="form">
             <input
-              type="text"
-              placeholder="Email or username"
+              type="email"
+              placeholder="Email address"
               value={forgotEmail}
               onChange={e => setForgotEmail(e.target.value)}
               className="border p-2 rounded flex-1"
@@ -114,7 +114,7 @@ export default function Login() {
             <button type="button" onClick={handleForgot} disabled={forgotLoading} className="bg-gray-600 text-white p-2 rounded">{forgotLoading ? 'Sending…' : 'Reset'}</button>
           </div>
           {forgotError && <p className="text-red-600 mt-2">{forgotError}</p>}
-          {forgotResult && <p className="text-green-600 mt-2">Temporary password: {forgotResult}</p>}
+          {forgotResult && <p className="text-green-600 mt-2">{forgotResult}</p>}
         </div>
       </form>
     </div>

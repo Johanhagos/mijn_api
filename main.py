@@ -1,7 +1,8 @@
 from fastapi import FastAPI, HTTPException, Body, Response, Request, UploadFile, File, Header
 from fastapi.middleware.cors import CORSMiddleware
 import hashlib
-from pydantic import BaseModel, Field
+import secrets
+from pydantic import BaseModel, EmailStr, Field
 from typing import List, Optional
 import json
 from pathlib import Path
@@ -19,6 +20,7 @@ from fastapi.security import OAuth2PasswordBearer
 import threading
 import signal
 import smtplib
+import ssl
 from email.message import EmailMessage
 
 # INTERNATIONAL TAX RATES DATABASE (2026)
@@ -298,6 +300,8 @@ if not READ_ONLY_FS and (DATA_DIR / "vat_compliance.json").exists():
 
 # Simple in-process lock to avoid concurrent writes from multiple requests (single-process only)
 _lock = threading.Lock()
+_password_reset_rate_lock = threading.Lock()
+_password_reset_attempts = {}
 
 # passlib CryptContext configured for bcrypt
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -560,6 +564,15 @@ class LoginRequest(BaseModel):
         raise ValueError("Either 'name' (username) or 'email' must be provided")
 
 
+class PasswordResetRequest(BaseModel):
+    email: EmailStr
+
+
+class PasswordResetConfirm(BaseModel):
+    token: str = Field(..., min_length=32, max_length=256)
+    new_password: str = Field(..., min_length=6, max_length=72)
+
+
 class RoleUpdate(BaseModel):
     role: str  # expected values: "admin" or "user"
 
@@ -617,17 +630,54 @@ def save_contact(contact_data: dict) -> None:
         CONTACTS_FILE.write_text(json.dumps(contacts, indent=4), encoding="utf-8")
 
 
+def _smtp_is_configured() -> bool:
+    host = (os.getenv("SMTP_HOST") or "").strip()
+    try:
+        port = int(os.getenv("SMTP_PORT", "0") or 0)
+    except ValueError:
+        return False
+    return bool(host and 1 <= port <= 65535)
+
+
+def _allow_password_reset_request(ip: str) -> bool:
+    now = time()
+    window_seconds = 60 * 60
+    with _password_reset_rate_lock:
+        attempts = [
+            timestamp
+            for timestamp in _password_reset_attempts.get(ip, [])
+            if now - timestamp < window_seconds
+        ]
+        if len(attempts) >= 5:
+            _password_reset_attempts[ip] = attempts
+            return False
+        attempts.append(now)
+        _password_reset_attempts[ip] = attempts
+
+        if len(_password_reset_attempts) > 10000:
+            for address, timestamps in list(_password_reset_attempts.items()):
+                active = [ts for ts in timestamps if now - ts < window_seconds]
+                if active:
+                    _password_reset_attempts[address] = active
+                else:
+                    _password_reset_attempts.pop(address, None)
+    return True
+
+
 def _send_email_smtp(to_address: str, subject: str, body: str) -> bool:
     """Send a simple email via SMTP using environment-configured credentials.
     Returns True on success, False on failure or when SMTP is not configured.
     """
     host = os.getenv("SMTP_HOST")
-    port = int(os.getenv("SMTP_PORT", "0") or 0)
+    try:
+        port = int(os.getenv("SMTP_PORT", "0") or 0)
+    except ValueError:
+        return False
     user = os.getenv("SMTP_USER")
     password = os.getenv("SMTP_PASS")
     from_addr = os.getenv("FROM_EMAIL", os.getenv("SMTP_FROM", "no-reply@apiblockchain.io"))
 
-    if not host or port == 0:
+    if not host or not 1 <= port <= 65535:
         # SMTP not configured
         return False
 
@@ -638,28 +688,23 @@ def _send_email_smtp(to_address: str, subject: str, body: str) -> bool:
         msg["To"] = to_address
         msg.set_content(body)
 
-        # Use implicit SSL for SMTPS (commonly port 465), otherwise use STARTTLS
+        tls_context = ssl.create_default_context()
         if port == 465:
-            if user and password:
-                server = smtplib.SMTP_SSL(host, port, timeout=10)
-                server.login(user, password)
-            else:
-                server = smtplib.SMTP_SSL(host, port, timeout=10)
+            with smtplib.SMTP_SSL(host, port, timeout=10, context=tls_context) as server:
+                if user and password:
+                    server.login(user, password)
+                server.send_message(msg)
         else:
-            server = smtplib.SMTP(host, port, timeout=10)
-            try:
-                server.starttls()
-            except Exception:
-                # Some servers may not support STARTTLS; continue without it
-                pass
-            if user and password:
-                server.login(user, password)
-
-        server.send_message(msg)
-        server.quit()
+            with smtplib.SMTP(host, port, timeout=10) as server:
+                server.ehlo()
+                server.starttls(context=tls_context)
+                server.ehlo()
+                if user and password:
+                    server.login(user, password)
+                server.send_message(msg)
         return True
     except Exception as e:
-        log_event(f"EMAIL_SEND_FAILED to={to_address} error={e}", to_address, "-")
+        log_event(f"EMAIL_SEND_FAILED error={type(e).__name__}", "-", "-")
         return False
 
 
@@ -1291,51 +1336,114 @@ async def login_for_access_token(
     }
 
 
-@app.post("/forgot_password")
-async def forgot_password(request: Request, payload: dict = Body(...)):
-    """Development-only password reset endpoint.
-
-    For local development this endpoint will reset the user's password
-    to a new randomly-generated temporary password and return it in the
-    JSON response so the developer can sign in. This endpoint is
-    explicitly disabled in production deployments.
-    """
-    if IS_PROD:
-        raise HTTPException(status_code=403, detail="Not allowed in production")
-
-    name = payload.get("name")
-    if not name:
-        raise HTTPException(status_code=400, detail="Missing 'name' field")
-
-    # Optional: allow caller to specify an explicit password to set (dev only)
-    set_to = payload.get("set_to")
-
-    users = load_users()
-    user = next((u for u in users if u.get("name") == name), None)
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-
-    import hashlib as _hl
-
-    if set_to:
-        # Developer explicitly provided a password — store as sha256$ for quick dev logins
-        user["password"] = "sha256$" + _hl.sha256(str(set_to).encode("utf-8")).hexdigest()
-        save_users(users)
-        ip = get_client_ip(request)
-        log_event("PASSWORD_SET", name, ip)
-        return {"detail": "password set (dev)", "password": "(hidden)"}
-
-    # Generate a temporary password and store it as a sha256$ entry
-    # (login endpoint supports sha256$ entries for dev convenience).
-    import secrets
-    temp_pw = secrets.token_urlsafe(8) + "A1!"
-    user["password"] = "sha256$" + _hl.sha256(temp_pw.encode("utf-8")).hexdigest()
-    save_users(users)
-
+@app.post("/forgot_password", status_code=202)
+async def forgot_password(request: Request, payload: PasswordResetRequest):
+    """Email a short-lived, single-use password reset link when the account exists."""
     ip = get_client_ip(request)
-    log_event("PASSWORD_RESET", name, ip)
+    if not _allow_password_reset_request(ip):
+        raise HTTPException(status_code=429, detail="Too many reset requests. Try again later.")
+    if not _smtp_is_configured():
+        log_event("PASSWORD_RESET_EMAIL_NOT_CONFIGURED", "-", ip)
+        raise HTTPException(
+            status_code=503,
+            detail="Password reset email is temporarily unavailable. Please contact support.",
+        )
 
-    return {"detail": "password reset", "password": temp_pw}
+    email = str(payload.email).strip().casefold()
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=30)
+    message = {"message": "If an account exists for that email, a password reset link has been sent."}
+
+    with _lock:
+        users = load_users()
+        user = next(
+            (u for u in users if str(u.get("email", "")).strip().casefold() == email),
+            None,
+        )
+        if not user:
+            return message
+
+        user["password_reset_token_hash"] = token_hash
+        user["password_reset_expires_at"] = expires_at.isoformat()
+        save_users(users)
+
+    reset_url = f"{PUBLIC_DASHBOARD_URL.rstrip('/')}/reset-password?token={token}"
+    email_body = (
+        "We received a request to reset the password for your APIBlockchain account.\n\n"
+        f"To choose a new password, open this link within 30 minutes:\n{reset_url}\n\n"
+        "If you did not request this, you can ignore this email."
+    )
+    if not _send_email_smtp(email, "Reset your APIBlockchain password", email_body):
+        with _lock:
+            users = load_users()
+            user = next(
+                (u for u in users if str(u.get("email", "")).strip().casefold() == email),
+                None,
+            )
+            if user and secrets.compare_digest(
+                str(user.get("password_reset_token_hash", "")), token_hash
+            ):
+                user.pop("password_reset_token_hash", None)
+                user.pop("password_reset_expires_at", None)
+                save_users(users)
+        log_event("PASSWORD_RESET_EMAIL_FAILED", "-", ip)
+        raise HTTPException(
+            status_code=503,
+            detail="Could not send the password reset email. Please try again later or contact support.",
+        )
+
+    log_event("PASSWORD_RESET_EMAIL_SENT", "-", ip)
+    return message
+
+
+@app.post("/reset_password")
+async def reset_password(payload: PasswordResetConfirm, request: Request):
+    password_bytes = payload.new_password.encode("utf-8")
+    if len(password_bytes) > BCRYPT_MAX_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Password is too long: maximum {BCRYPT_MAX_BYTES} UTF-8 bytes",
+        )
+
+    token_hash = hashlib.sha256(payload.token.encode("utf-8")).hexdigest()
+    now = datetime.now(timezone.utc)
+    with _lock:
+        users = load_users()
+        user = next(
+            (
+                u for u in users
+                if secrets.compare_digest(
+                    str(u.get("password_reset_token_hash", "")), token_hash
+                )
+            ),
+            None,
+        )
+        if not user:
+            raise HTTPException(status_code=400, detail="Reset link is invalid or expired.")
+
+        try:
+            expires_at = datetime.fromisoformat(
+                str(user.get("password_reset_expires_at", "")).replace("Z", "+00:00")
+            )
+        except ValueError:
+            expires_at = now
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if expires_at <= now:
+            user.pop("password_reset_token_hash", None)
+            user.pop("password_reset_expires_at", None)
+            save_users(users)
+            raise HTTPException(status_code=400, detail="Reset link is invalid or expired.")
+
+        user["password"] = _hash_password(payload.new_password)
+        user.pop("password_reset_token_hash", None)
+        user.pop("password_reset_expires_at", None)
+        save_users(users)
+
+    clear_attempts(user["name"])
+    log_event("PASSWORD_RESET", user["name"], get_client_ip(request))
+    return {"message": "Password reset successfully. You can now sign in."}
 
 
 @app.post("/refresh")
