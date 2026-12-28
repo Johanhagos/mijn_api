@@ -25,7 +25,7 @@ jobs:
           pip install pytest
 
       - name: Run tests
-        run: pytest -q
+        run: pytest tests -q
 
   deploy:
     needs: test
